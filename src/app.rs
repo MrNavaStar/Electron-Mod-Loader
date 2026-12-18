@@ -123,6 +123,12 @@ impl ModManager {
             .map(|name| self.paths.mods_dir().join(name))
             .collect();
 
+        crate::log(&format!(
+            "Launching {} ({}) with {} mod(s).",
+            app.name,
+            executable.display(),
+            script_count
+        ));
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let _ = sender.send(inject::run(&executable, &scripts));
@@ -299,7 +305,7 @@ pub fn launch_configured_app(id: Uuid) -> AppResult<()> {
         .map(|name| paths.mods_dir().join(name))
         .collect();
     for message in inject::run(&app.executable, &scripts)? {
-        println!("{message}");
+        crate::log(&message);
     }
     Ok(())
 }

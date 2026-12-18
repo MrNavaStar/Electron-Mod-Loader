@@ -5,7 +5,8 @@
 //! 1. Spawn the executable with `--remote-debugging-port=<port>`.
 //! 2. Poll `http://127.0.0.1:<port>/json/list` for DevTools pages.
 //! 3. Connect to each page's `webSocketDebuggerUrl`.
-//! 4. Evaluate each mod script with `Runtime.evaluate`.
+//! 4. Wait for each page's document to finish loading.
+//! 5. Evaluate each mod script with `Runtime.evaluate`.
 
 use crate::model::AppResult;
 use serde::Deserialize;
@@ -27,6 +28,10 @@ const INJECT_LOOP_TIMEOUT: Duration = Duration::from_secs(30);
 const INJECT_LOOP_SLEEP: Duration = Duration::from_millis(1000);
 /// Upper bound on debugger messages consumed while waiting for one response.
 const MAX_RESPONSE_MESSAGES: usize = 32;
+/// How long to wait for a page's DOM to become usable before injecting its
+/// mods, and how often to re-check while waiting.
+const DOCUMENT_READY_TIMEOUT: Duration = Duration::from_secs(20);
+const DOCUMENT_READY_POLL: Duration = Duration::from_millis(250);
 
 type DebugSocket = WebSocket<MaybeTlsStream<TcpStream>>;
 
@@ -59,6 +64,7 @@ pub fn run(executable: &Path, scripts: &[PathBuf]) -> AppResult<Vec<String>> {
             }
 
             found_page_ids.push(page.id);
+            crate::log(&format!("Found debug page \"{}\" ({})", page.title, page.web_socket_url));
 
             let Ok((mut socket, _response)) = connect(page.web_socket_url.as_str()) else {
                 messages.push(format!(
@@ -68,18 +74,25 @@ pub fn run(executable: &Path, scripts: &[PathBuf]) -> AppResult<Vec<String>> {
                 continue;
             };
 
+            if let Err(error) = wait_for_document_ready(&mut socket, next_message_id) {
+                let message = format!("Mods for \"{}\" were not injected: {error}", page.title);
+                crate::log(&message);
+                messages.push(message);
+                next_message_id += 1;
+                continue;
+            }
+            next_message_id += 1;
+            crate::log(&format!("Document ready in \"{}\".", page.title));
+
             for (name, source) in &sources {
-                match evaluate(&mut socket, source, next_message_id) {
-                    Ok(()) => {
-                        messages.push(format!("Injected {name} into \"{}\"", page.title))
-                    }
+                let message = match evaluate(&mut socket, source, next_message_id) {
+                    Ok(()) => format!("Injected {name} into \"{}\"", page.title),
                     Err(error) => {
-                        messages.push(format!(
-                            "Mod {name} failed in \"{}\": {error}",
-                            page.title
-                        ));
+                        format!("Mod {name} failed in \"{}\": {error}", page.title)
                     }
-                }
+                };
+                crate::log(&message);
+                messages.push(message);
                 next_message_id += 1;
             }
         }
@@ -162,6 +175,70 @@ fn read_scripts(scripts: &[PathBuf]) -> AppResult<Vec<(String, String)>> {
     Ok(sources)
 }
 
+/// Send a command to the debugger and return the response carrying `id`.
+fn send_command(
+    socket: &mut DebugSocket,
+    payload: serde_json::Value,
+    id: u64,
+) -> AppResult<serde_json::Value> {
+    socket
+        .send(Message::Text(payload.to_string()))
+        .map_err(|error| format!("Could not send the debugger command: {error}"))?;
+
+    for _ in 0..MAX_RESPONSE_MESSAGES {
+        let message = socket
+            .read()
+            .map_err(|error| format!("Could not read the debugger response: {error}"))?;
+        let text = match message {
+            Message::Text(text) => text,
+            _ => continue,
+        };
+        let response: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|error| format!("Malformed response from the debugger: {error}"))?;
+        if response.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
+            return Ok(response);
+        }
+    }
+    Err("The debugger did not answer the request.".to_owned())
+}
+
+/// Wait until the page behind `socket` has finished parsing its document, so
+/// injected mods do not run against a missing `document.body`. Pages appear
+/// in the debugger list before their HTML is loaded; failures such as a
+/// destroyed execution context during navigation are treated as "not ready"
+/// and retried until the timeout.
+fn wait_for_document_ready(socket: &mut DebugSocket, id: u64) -> AppResult<()> {
+    let payload = json!({
+        "id": id,
+        "method": "Runtime.evaluate",
+        "params": {
+            "expression": "document.readyState !== 'loading' && document.body !== null",
+            "returnByValue": true,
+        },
+    });
+
+    let start = Instant::now();
+    loop {
+        let response = send_command(socket, payload.clone(), id)?;
+        let ready = response.get("error").is_none()
+            && response.pointer("/result/exceptionDetails").is_none()
+            && response
+                .pointer("/result/result/value")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+        if ready {
+            return Ok(());
+        }
+        if start.elapsed() >= DOCUMENT_READY_TIMEOUT {
+            return Err(format!(
+                "The page did not finish loading its document within {} seconds.",
+                DOCUMENT_READY_TIMEOUT.as_secs()
+            ));
+        }
+        thread::sleep(DOCUMENT_READY_POLL);
+    }
+}
+
 /// Evaluate `expression` in the page behind `socket`, following
 /// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-evaluate
 fn evaluate(socket: &mut DebugSocket, expression: &str, id: u64) -> AppResult<()> {
@@ -177,32 +254,14 @@ fn evaluate(socket: &mut DebugSocket, expression: &str, id: u64) -> AppResult<()
             "awaitPromise": true,
         },
     });
-    socket
-        .send(Message::Text(payload.to_string()))
-        .map_err(|error| format!("Could not send the injection script: {error}"))?;
-
-    for _ in 0..MAX_RESPONSE_MESSAGES {
-        let message = socket
-            .read()
-            .map_err(|error| format!("Could not read the debugger response: {error}"))?;
-        let text = match message {
-            Message::Text(text) => text,
-            _ => continue,
-        };
-        let response: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|error| format!("Malformed response from the debugger: {error}"))?;
-        if response.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
-            continue;
-        }
-        if let Some(error) = response.get("error") {
-            return Err(format!("The debugger rejected the injection: {error}"));
-        }
-        if let Some(details) = response.pointer("/result/exceptionDetails") {
-            return Err(describe_exception(details));
-        }
-        return Ok(());
+    let response = send_command(socket, payload, id)?;
+    if let Some(error) = response.get("error") {
+        return Err(format!("The debugger rejected the injection: {error}"));
     }
-    Err("The debugger did not answer the injection request.".to_owned())
+    if let Some(details) = response.pointer("/result/exceptionDetails") {
+        return Err(describe_exception(details));
+    }
+    Ok(())
 }
 
 /// Turns a DevTools `exceptionDetails` payload into a readable error message,

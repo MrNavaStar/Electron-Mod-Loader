@@ -197,10 +197,36 @@ fn evaluate(socket: &mut DebugSocket, expression: &str, id: u64) -> AppResult<()
         if let Some(error) = response.get("error") {
             return Err(format!("The debugger rejected the injection: {error}"));
         }
-        if response.pointer("/result/exceptionDetails").is_some() {
-            return Err("The injected script raised an exception in the application.".to_owned());
+        if let Some(details) = response.pointer("/result/exceptionDetails") {
+            return Err(describe_exception(details));
         }
         return Ok(());
     }
     Err("The debugger did not answer the injection request.".to_owned())
+}
+
+/// Turns a DevTools `exceptionDetails` payload into a readable error message,
+/// following https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#type-ExceptionDetails
+fn describe_exception(details: &serde_json::Value) -> String {
+    // `exception.description` is the full error text (usually including the
+    // stack trace); fall back to the summary `text` when it is missing.
+    let mut message = details
+        .pointer("/exception/description")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| details.get("text").and_then(serde_json::Value::as_str))
+        .unwrap_or("The script threw an exception.")
+        .to_owned();
+
+    // Append where the exception happened, e.g. "at file:///.../app.js:12:34".
+    if let Some(url) = details.get("url").and_then(serde_json::Value::as_str) {
+        message.push_str(&format!(" at {url}"));
+        if let Some(line) = details.get("lineNumber").and_then(serde_json::Value::as_u64) {
+            message.push_str(&format!(":{line}"));
+            if let Some(column) = details.get("columnNumber").and_then(serde_json::Value::as_u64) {
+                message.push_str(&format!(":{column}"));
+            }
+        }
+    }
+
+    message
 }

@@ -83,9 +83,9 @@ pub(super) fn draw_options(
         }
     });
     ui.label("JavaScript files are copied to the managed mod library and enabled per application.");
-    ui.colored_label(
-        egui::Color32::YELLOW,
-        "Mods are organized here but are not executed or injected into applications.",
+    ui.label(
+        "Enabled mods are injected into the application through the Chrome DevTools remote \
+         debugging protocol when you launch it.",
     );
     ui.add_space(8.0);
 

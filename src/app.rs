@@ -1,4 +1,5 @@
 use crate::{
+    inject,
     model::{AppResult, Config, ElectronApp},
     shortcut,
     storage::{unique_mod_path, Paths},
@@ -8,8 +9,9 @@ use directories::UserDirs;
 use eframe::egui;
 use std::{
     fs,
-    path::Path,
-    process::Command,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
 };
 use uuid::Uuid;
 
@@ -17,7 +19,8 @@ pub struct ModManager {
     paths: Paths,
     config: Config,
     options_for: Option<Uuid>,
-    message: Option<String>,
+    message: Option<(String, bool)>,
+    injection_status: Option<mpsc::Receiver<AppResult<Vec<String>>>>,
 }
 
 impl ModManager {
@@ -29,11 +32,16 @@ impl ModManager {
             config,
             options_for: None,
             message: None,
+            injection_status: None,
         })
     }
 
     fn set_message(&mut self, message: impl Into<String>) {
-        self.message = Some(message.into());
+        self.message = Some((message.into(), true));
+    }
+
+    fn set_status(&mut self, message: impl Into<String>) {
+        self.message = Some((message.into(), false));
     }
 
     fn save(&mut self) {
@@ -101,7 +109,47 @@ impl ModManager {
     }
 
     fn launch(&mut self, id: Uuid) -> AppResult<()> {
-        launch_from_config(&self.config, id)
+        let app = self
+            .config
+            .apps
+            .iter()
+            .find(|app| app.id == id)
+            .ok_or_else(|| "The selected application is no longer configured.".to_owned())?;
+        let executable = app.executable.clone();
+        let script_count = app.enabled_mods.len();
+        let scripts: Vec<PathBuf> = app
+            .enabled_mods
+            .iter()
+            .map(|name| self.paths.mods_dir().join(name))
+            .collect();
+
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(inject::run(&executable, &scripts));
+        });
+        self.injection_status = Some(receiver);
+        self.set_status(format!(
+            "Launching {} and injecting {} mod(s)...",
+            app.name, script_count
+        ));
+        Ok(())
+    }
+
+    fn poll_injection_status(&mut self) {
+        let Some(receiver) = self.injection_status.as_ref() else {
+            return;
+        };
+        let outcomes: Vec<AppResult<Vec<String>>> = receiver.try_iter().collect();
+        if outcomes.is_empty() {
+            return;
+        }
+        self.injection_status = None;
+        for outcome in outcomes {
+            match outcome {
+                Ok(messages) => self.set_status(messages.join("\n")),
+                Err(error) => self.set_message(error),
+            }
+        }
     }
 
     fn add_mod(&mut self, app_id: Uuid) -> AppResult<()> {
@@ -208,6 +256,7 @@ impl ModManager {
 
 impl eframe::App for ModManager {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_injection_status();
         let mut actions = Vec::new();
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Electron Mod Loader");
@@ -219,9 +268,14 @@ impl eframe::App for ModManager {
                 ui::draw_apps(ui, &self.config, &mut actions);
             }
 
-            if let Some(message) = &self.message {
+            if let Some((message, is_error)) = &self.message {
                 ui.add_space(8.0);
-                ui.colored_label(egui::Color32::LIGHT_RED, message);
+                let color = if *is_error {
+                    egui::Color32::LIGHT_RED
+                } else {
+                    egui::Color32::LIGHT_GREEN
+                };
+                ui.colored_label(color, message);
             }
         });
 
@@ -234,17 +288,18 @@ impl eframe::App for ModManager {
 pub fn launch_configured_app(id: Uuid) -> AppResult<()> {
     let paths = Paths::new()?;
     let config = paths.load_config()?;
-    launch_from_config(&config, id)
-}
-
-fn launch_from_config(config: &Config, id: Uuid) -> AppResult<()> {
     let app = config
         .apps
         .iter()
         .find(|app| app.id == id)
         .ok_or_else(|| "The selected application is no longer configured.".to_owned())?;
-    Command::new(&app.executable)
-        .spawn()
-        .map_err(|error| format!("Could not launch {}: {error}", app.executable.display()))?;
+    let scripts: Vec<PathBuf> = app
+        .enabled_mods
+        .iter()
+        .map(|name| paths.mods_dir().join(name))
+        .collect();
+    for message in inject::run(&app.executable, &scripts)? {
+        println!("{message}");
+    }
     Ok(())
 }
